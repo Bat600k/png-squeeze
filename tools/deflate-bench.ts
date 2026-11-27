@@ -20,7 +20,8 @@ for (const dir of process.argv.slice(2)) {
     // SMALL=1 keeps the palette and grey candidates only, SMALL=0 the others.
     if (process.env.SMALL !== undefined && (raw.length <= 1_100_000) !== (process.env.SMALL === '1')) continue;
     const t0 = performance.now();
-    const z = zlibCompress(raw, opts);
+    // Grey candidates start from a greedy parse's prices, as squeeze.ts does.
+    const z = zlibCompress(raw, String(e.plan).startsWith('ct0') && !process.env.OPTS?.includes('basins') ? { ...opts, basins: ['greedy'] } : opts);
     ms += performance.now() - t0;
     if (process.env.CHECK === '1' && Buffer.compare(inflateSync(z), raw) !== 0) throw new Error(`${e.file}: round trip failed`);
     const bytes = z.length + e.extra;
