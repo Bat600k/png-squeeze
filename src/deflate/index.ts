@@ -1,0 +1,170 @@
+// The DEFLATE/zlib encoder: match finding once, optimal parsing iterated under prices learnt from the previous parse,
+// block splitting, a re-parse of each block under its own prices, and the cheapest coding of every block. Every
+// candidate layout is costed exactly and the cheapest one is written.
+
+import { BitWriter } from './bits.ts';
+import { histogram, newLz, planBlock, writeBlock, type Lz } from './block.ts';
+import { findMatches, type Matches } from './matcher.ts';
+import { optimalParse, parseScratch, pricesFromCounts, type ParseScratch, type Prices } from './parse.ts';
+import { splitSymbols } from './split.ts';
+import { MIN_MATCH } from './tables.ts';
+import { adler32 } from '../png/crc32.ts';
+
+export type DeflateOptions = {
+  /** Match finder tree nodes visited per position. */
+  depth: number;
+  /** Tree nodes visited when inserting positions inside a long match. */
+  skipDepth: number;
+  nice: number;
+  /** Whole-stream parse passes before splitting. */
+  passes: number;
+  /** Rounds of split, then re-parse every block under its own prices. */
+  blockRounds: number;
+  /** Parse passes per block in each round. */
+  blockPasses: number;
+  maxBlocks: number;
+  /** Match lengths up to this are all tried as ends of a match in the parse; longer ones only near their end. */
+  relaxCap: number;
+  /** Most matches kept per position. */
+  keep: number;
+};
+
+export const DEFAULT_OPTIONS: DeflateOptions = { depth: 512, skipDepth: 512, nice: 258, passes: 3, blockRounds: 2, blockPasses: 2, maxBlocks: 64, relaxCap: 258, keep: 4 };
+
+/** Buffers one compression reuses across its passes: the parser's, and one parse-sized symbol buffer that every pass
+ * writes into (what is kept is copied out at its exact size). */
+type Work = { parse: ParseScratch; lz: Lz };
+
+let cachedWork: Work | null = null;
+
+/** The work buffers for an input of n bytes, reused from the previous call when they are big enough. */
+function workFor(n: number): Work {
+  if (cachedWork === null || cachedWork.lz.len.length < n) cachedWork = { parse: parseScratch(n), lz: newLz(n) };
+  return cachedWork;
+}
+
+function fresh(work: Work): Lz {
+  work.lz.count = 0;
+  return work.lz;
+}
+
+function compact(lz: Lz): Lz {
+  return { len: lz.len.slice(0, lz.count), dist: lz.dist.slice(0, lz.count), count: lz.count };
+}
+
+/** A first parse to learn prices from: the longest match wherever there is one. */
+function greedyParse(data: Uint8Array, m: Matches, work: Work): Lz {
+  const lz = fresh(work);
+  let i = 0;
+  while (i < data.length) {
+    const s = m.offset[i];
+    const e = m.offset[i + 1];
+    if (e > s) {
+      const l = m.len[e - 1] + MIN_MATCH;
+      lz.len[lz.count] = l;
+      lz.dist[lz.count++] = m.dist[e - 1];
+      i += l;
+    } else {
+      lz.len[lz.count] = 0;
+      lz.dist[lz.count++] = data[i];
+      i++;
+    }
+  }
+  return compact(lz);
+}
+
+function pricesOf(lz: Lz, from: number, to: number): Prices {
+  const h = histogram(lz, from, to);
+  return pricesFromCounts(h.litlen, h.dist);
+}
+
+/** A parse with its blocks: symbol index cuts and the matching byte positions. */
+type Layout = { lz: Lz; symCuts: number[]; byteCuts: number[]; bits: number };
+
+function byteCutsOf(lz: Lz, symCuts: number[]): number[] {
+  const out: number[] = [];
+  let pos = 0;
+  let c = 0;
+  for (let i = 0; i <= lz.count; i++) {
+    while (c < symCuts.length && symCuts[c] === i) {
+      out.push(pos);
+      c++;
+    }
+    if (i < lz.count) pos += lz.len[i] === 0 ? 1 : lz.len[i];
+  }
+  return out;
+}
+
+function layoutOf(lz: Lz, symCuts: number[]): Layout {
+  const byteCuts = byteCutsOf(lz, symCuts);
+  let bits = 0;
+  for (let b = 0; b + 1 < symCuts.length; b++) bits += planBlock(lz, symCuts[b], symCuts[b + 1], byteCuts[b + 1] - byteCuts[b]).bits;
+  return { lz, symCuts, byteCuts, bits };
+}
+
+/** Re-parses every block of `layout` alone (no match crosses a cut) under prices learnt from its own symbols. */
+function reparseBlocks(data: Uint8Array, m: Matches, layout: Layout, passes: number, relaxCap: number, work: Work): Layout {
+  const { lz, symCuts, byteCuts } = layout;
+  const next = fresh(work);
+  const cuts = [0];
+  for (let b = 0; b + 1 < symCuts.length; b++) {
+    let prices = pricesOf(lz, symCuts[b], symCuts[b + 1]);
+    for (let p = 0; p < passes; p++) {
+      const start = next.count;
+      optimalParse(data, m, byteCuts[b], byteCuts[b + 1], prices, next, work.parse, relaxCap);
+      if (p + 1 < passes) {
+        prices = pricesOf(next, start, next.count);
+        next.count = start;
+      }
+    }
+    cuts.push(next.count);
+  }
+  return layoutOf(compact(next), cuts);
+}
+
+/** Raw DEFLATE stream of `data`. */
+export function deflateRaw(data: Uint8Array, opts: DeflateOptions = DEFAULT_OPTIONS): Uint8Array {
+  const n = data.length;
+  const m = findMatches(data, { depth: opts.depth, nice: opts.nice, skipDepth: opts.skipDepth, keep: opts.keep });
+
+  const work = workFor(n);
+  let lz = greedyParse(data, m, work);
+  for (let p = 0; p < opts.passes; p++) {
+    const prices = pricesOf(lz, 0, lz.count);
+    const next = fresh(work);
+    optimalParse(data, m, 0, n, prices, next, work.parse, opts.relaxCap);
+    lz = compact(next);
+  }
+
+  let best = layoutOf(lz, [0, lz.count]);
+  let current = best;
+  for (let r = 0; r < opts.blockRounds; r++) {
+    const split = layoutOf(current.lz, splitSymbols(current.lz, opts.maxBlocks));
+    if (split.bits < best.bits) best = split;
+    current = reparseBlocks(data, m, split, opts.blockPasses, opts.relaxCap, work);
+    if (current.bits < best.bits) best = current;
+  }
+
+  const { lz: out, symCuts, byteCuts } = best;
+  const w = new BitWriter(Math.max(1024, n >> 2));
+  for (let b = 0; b + 1 < symCuts.length; b++) {
+    const plan = planBlock(out, symCuts[b], symCuts[b + 1], byteCuts[b + 1] - byteCuts[b]);
+    writeBlock(w, plan, out, symCuts[b], symCuts[b + 1], data, byteCuts[b], byteCuts[b + 1], b + 2 === symCuts.length);
+  }
+  return w.bytes();
+}
+
+/** A zlib stream (RFC 1950) of `data`. */
+export function zlibCompress(data: Uint8Array, opts: DeflateOptions = DEFAULT_OPTIONS): Uint8Array {
+  const raw = deflateRaw(data, opts);
+  const out = new Uint8Array(raw.length + 6);
+  out[0] = 0x78;
+  out[1] = 0xda;
+  out.set(raw, 2);
+  const a = adler32(data);
+  out[raw.length + 2] = a >>> 24;
+  out[raw.length + 3] = (a >>> 16) & 0xff;
+  out[raw.length + 4] = (a >>> 8) & 0xff;
+  out[raw.length + 5] = a & 0xff;
+  return out;
+}
