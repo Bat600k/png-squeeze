@@ -92,8 +92,8 @@ function exact(grid: Grid, a: number, b: number): number {
  * Splits the parse into blocks. Returns the cuts as symbol indices (first 0, last lz.count); the byte position of
  * each cut follows from the parse.
  */
-export function splitSymbols(lz: Lz, maxBlocks = 64): number[] {
-  const step = Math.max(32, Math.ceil(lz.count / 1500));
+export function splitSymbols(lz: Lz, maxBlocks = 64, gridPoints = 1500, tries = 3): number[] {
+  const step = Math.max(16, Math.ceil(lz.count / gridPoints));
   const grid = gridOf(lz, step);
   const last = grid.points - 1;
   const cuts = new Set<number>([0, last]);
@@ -109,7 +109,7 @@ export function splitSymbols(lz: Lz, maxBlocks = 64): number[] {
     let bestL = 0;
     let bestR = 0;
     let bestSum = whole;
-    for (let k = 0; k < Math.min(3, ranked.length); k++) {
+    for (let k = 0; k < Math.min(tries, ranked.length); k++) {
       const s = ranked[k][1];
       const l = exact(grid, a, s);
       const r = exact(grid, s, b);
@@ -126,3 +126,4 @@ export function splitSymbols(lz: Lz, maxBlocks = 64): number[] {
   }
   return [...cuts].sort((x, y) => x - y).map((g) => grid.symbol[g]);
 }
+

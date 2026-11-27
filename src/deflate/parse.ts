@@ -48,9 +48,13 @@ export function parseScratch(n: number): ParseScratch {
 
 /**
  * Appends to `lz` the cheapest parse of data[from, to) under `prices`, matches truncated at `to`. Every length of a
- * match up to `relaxCap` is tried as a way to end it; past that only its last `relaxTail` lengths are.
+ * match up to `relaxCap` is tried as a way to end it; past that only its last `relaxTail` lengths are. Where a
+ * match merely continues one of the previous position's (same distance, one byte shorter or both at the 258 cap),
+ * the ends in between were already tried from the previous position at almost the same price, so only its first
+ * `contCap` lengths and its full length are: this keeps long repeated regions, where every position holds a
+ * 258-byte match, from costing 256 tries a byte.
  */
-export function optimalParse(data: Uint8Array, m: Matches, from: number, to: number, prices: Prices, lz: Lz, work: ParseScratch, relaxCap = 258, relaxTail = 8): void {
+export function optimalParse(data: Uint8Array, m: Matches, from: number, to: number, prices: Prices, lz: Lz, work: ParseScratch, relaxCap = 258, relaxTail = 8, contCap = 258): void {
   const n = to - from;
   const { stepLen, stepDist } = work;
   const cost = ring;
@@ -72,17 +76,26 @@ export function optimalParse(data: Uint8Array, m: Matches, from: number, to: num
       cost[(i + 1) & mask] = c;
       stepLen[i + 1] = 1;
     }
+    const room = n - i;
     const end = offset[pos + 1];
     let k = offset[pos];
     if (k === end) continue;
-    const room = n - i;
     let shortest = MIN_MATCH;
+    // The previous position's matches, to recognise continuations (none at the start of the range).
+    const prevStart = i > 0 ? offset[pos - 1] : k;
     for (; k < end; k++) {
-      let L = mlen[k] + MIN_MATCH;
+      const raw = mlen[k];
+      let L = raw + MIN_MATCH;
       const d = mdist[k];
       if (L > room) L = room;
       const dc = base + distP[DIST_CODE[d]];
-      const top = L <= relaxCap ? L : relaxCap;
+      // A continuation: the previous position had this distance one byte longer (or both at the 258 cap).
+      let cont = false;
+      for (let j = prevStart; j < offset[pos] && !cont; j++) cont = mdist[j] === d && (mlen[j] === raw + 1 || (raw === 255 && mlen[j] === 255));
+      const cap = cont ? contCap : relaxCap;
+      const top = L <= cap ? L : cap;
+      // A continuation adds only one end the previous position could not reach: its full length.
+      const tail = cont ? 0 : relaxTail;
       for (let l = shortest; l <= top; l++) {
         const t = dc + lenP[l];
         if (t < cost[(i + l) & mask]) {
@@ -92,7 +105,7 @@ export function optimalParse(data: Uint8Array, m: Matches, from: number, to: num
         }
       }
       if (L > top) {
-        for (let l = Math.max(top + 1, shortest, L - relaxTail); l <= L; l++) {
+        for (let l = Math.max(top + 1, shortest, L - tail); l <= L; l++) {
           const t = dc + lenP[l];
           if (t < cost[(i + l) & mask]) {
             cost[(i + l) & mask] = t;

@@ -15,18 +15,22 @@ in as few bytes as possible, eight images inside one 60-second, single-CPU budge
    colours, grey (type 0) or grey+alpha (type 4) when every pixel is grey, RGB (type 2) or RGBA (type 6) otherwise,
    and a tRNS colour key instead of an alpha channel when a single fully transparent value allows it. Transparent
    pixels keep their colour, so the result is exact in all four channels.
-2. **Filters** (`src/filtering.ts`). Palette indices stay unfiltered. Channel data gets three plans: no filter,
-   a per-row brute force (each of the five PNG filters compressed by zlib after the 32 KiB already chosen), and a
-   brute force over pairs of rows that looks one pair ahead and leans towards unfiltered rows, which keep matching
-   each other (skipped for photographic images, where it never wins). zlib weighs the plans quickly and the lightest
-   goes on to our own deflate.
+2. **Filters** (`src/filtering.ts`). Palette indices are left unfiltered, or Up where a row repeats the one above
+   (both are compressed when zlib cannot tell them apart). Channel data gets four plans: no filter, a per-row brute
+   force (each of the five PNG filters compressed by zlib after the 32 KiB already chosen), a brute force over pairs
+   of rows that looks one pair ahead and leans towards unfiltered rows, and a stitched plan that takes each band of
+   16 rows from whichever of those compresses it smallest. zlib weighs the plans quickly and the lightest goes on.
 3. **Deflate** (`src/deflate/`), our own encoder:
-   - binary-tree match finder (`matcher.ts`) with deep searches, a hashed table of 3-byte strings for short matches, and
-     O(1) insertion for runs and repeating pixel patterns, so flat and transparent areas cost almost nothing;
+   - binary-tree match finder (`matcher.ts`) with deep searches at every position, inside long matches too, a
+     hashed table of 3-byte strings for short matches, and O(1) insertion for runs and repeating pixel patterns;
    - optimal parsing (`parse.ts`): a shortest path over every position under bit prices learnt from the previous
-     pass, iterated;
+     pass; a match that merely continues the previous position's only adds its full length, which keeps long
+     repeated regions cheap to parse;
+   - the whole-stream passes run with long-match interiors hidden (their prices converge better) and start from a
+     literals-only model (or a greedy parse's statistics for grey images): where the price iteration starts decides
+     which optimum it settles in;
    - block splitting (`split.ts`) on the symbol stream, accepted only when the exact cost of the two blocks beats
-     the one; every block is then re-parsed under its own prices;
+     the one; every block is then re-parsed under its own prices with every match available;
    - exact block coding (`block.ts`): length-limited Huffman codes by package-merge, the cheapest run-length coding
      of the tree header, and the cheapest of dynamic, fixed or stored blocks.
 4. **Container** (`src/png/`): CRC-32, Adler-32, the chunk writer and a decoder used to read the input and, in the

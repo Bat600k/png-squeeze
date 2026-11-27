@@ -184,20 +184,25 @@ export function dynamicBits(h: Histogram): number {
   return 3 + bestHeader(lit, dist).bits + dataBits(h, lit, dist);
 }
 
-/** The cheapest way to write the symbols [from, to) of `lz`, covering `bytes` input bytes. */
-export function planBlock(lz: Lz, from: number, to: number, bytes: number): BlockPlan {
+/**
+ * The cheapest way to write the symbols [from, to) of `lz`, covering `bytes` input bytes. `thorough` also tries
+ * trees from evened counts (a few bytes saved a block; worth it when writing, not when comparing layouts).
+ */
+export function planBlock(lz: Lz, from: number, to: number, bytes: number, thorough = false): BlockPlan {
   const h = histogram(lz, from, to);
   let { lit, dist } = treesFor(h);
   let header = bestHeader(lit, dist);
   let dyn = 3 + header.bits + dataBits(h, lit, dist);
-  // Trees from evened counts cost a little more in data but may save more in the header.
-  const even = treesFor({ litlen: evenedCounts(h.litlen), dist: evenedCounts(h.dist) });
-  const evenHeader = bestHeader(even.lit, even.dist);
-  const evenDyn = 3 + evenHeader.bits + dataBits(h, even.lit, even.dist);
-  if (evenDyn < dyn) {
-    ({ lit, dist } = even);
-    header = evenHeader;
-    dyn = evenDyn;
+  if (thorough) {
+    // Trees from evened counts cost a little more in data but may save more in the header.
+    const even = treesFor({ litlen: evenedCounts(h.litlen), dist: evenedCounts(h.dist) });
+    const evenHeader = bestHeader(even.lit, even.dist);
+    const evenDyn = 3 + evenHeader.bits + dataBits(h, even.lit, even.dist);
+    if (evenDyn < dyn) {
+      ({ lit, dist } = even);
+      header = evenHeader;
+      dyn = evenDyn;
+    }
   }
   const fixed = 3 + dataBits(h, FIXED_LIT, FIXED_DIST);
   // Stored: worst-case alignment padding plus 4 bytes of length fields per 65535-byte piece.

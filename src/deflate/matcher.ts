@@ -21,6 +21,8 @@ export type MatchOptions = {
   nice: number;
   /** Most tree nodes visited when inserting a position inside a long match. */
   skipDepth?: number;
+  /** Search every position, even inside a long match (slower; for experiments). */
+  noSkip?: boolean;
   /** Most matches kept per position: the shortest and the longest ones (bounds the result's memory). */
   keep?: number;
 };
@@ -32,6 +34,7 @@ export type Matches = {
   len: Uint8Array;
   dist: Uint16Array;
 };
+
 
 const HASH3_BITS = 16;
 const HASH4_BITS = 20;
@@ -117,11 +120,13 @@ export function findMatches(data: Uint8Array, opts: MatchOptions): Matches {
     const k4 = Math.imul(k3 ^ (data[i + 3] << 24), 0x9e3779b1) >>> (32 - HASH4_BITS);
     let node = h4[k4];
     h4[k4] = i;
-    if (!record && lastPos === i - 1 && node === lastNode + 1 && lastLen >= stopAt) {
-      // The root is the successor of the node just replaced: it matches i on at least lastLen - 1 bytes.
+    if (lastPos === i - 1 && node === lastNode + 1 && lastLen >= stopAt) {
+      // The root is the successor of the node just replaced: it matches i on at least lastLen - 1 bytes. A walk would
+      // stop at this first node too, so this records exactly what the walk would, without comparing again.
       let len = lastLen - 1;
       while (len < maxLen && data[node + len] === data[i + len]) len++;
       if (len >= stopAt || len === maxLen) {
+        if (record && len > best) push(len, i - node);
         child[2 * i] = child[2 * node];
         child[2 * i + 1] = child[2 * node + 1];
         lastPos = i;
@@ -193,7 +198,7 @@ export function findMatches(data: Uint8Array, opts: MatchOptions): Matches {
       mdist.copyWithin(offset[i] + 1, from, count);
       count = offset[i] + keep;
     }
-    if (longest >= nice) {
+    if (longest >= nice && !opts.noSkip) {
       // Positions inside a long match are not searched; they are still inserted so later rows find them as
       // candidates (a run or a repeating pattern takes the shortcut at the top of insert).
       const stop = Math.min(n, i + longest);
@@ -206,4 +211,38 @@ export function findMatches(data: Uint8Array, opts: MatchOptions): Matches {
   }
   offset[n] = count;
   return { offset, len: mlen.subarray(0, count), dist: mdist.subarray(0, count) };
+}
+
+/**
+ * Drops the matches of positions deep inside long matches, in place. Walking forward, a position whose longest match
+ * reaches `nice` hides the positions after it up to `free` bytes before that match ends; the last `free` positions
+ * keep their matches (and start no hiding of their own), so the parse can still choose where to cut. With `free` 0
+ * this is the classic skip; with `free` of MAX_MATCH or more nothing is dropped. Searching every position but hiding
+ * most of the long-match interiors avoids price iterations drifting on photographic content, while keeping the cut
+ * choices that pay on flat content.
+ */
+export function hideInteriors(m: Matches, n: number, nice: number, free: number): Matches {
+  if (free >= MAX_MATCH) return m;
+  const { offset, len, dist } = m;
+  let write = 0;
+  let hideUntil = 0;
+  let freeUntil = 0;
+  for (let p = 0; p < n; p++) {
+    const s = offset[p];
+    const e = offset[p + 1];
+    offset[p] = write;
+    if (p < hideUntil) continue;
+    for (let k = s; k < e; k++) {
+      len[write] = len[k];
+      dist[write] = dist[k];
+      write++;
+    }
+    if (p >= freeUntil && e > s && len[e - 1] + MIN_MATCH >= nice) {
+      const L = len[e - 1] + MIN_MATCH;
+      hideUntil = p + L - free;
+      freeUntil = p + L;
+    }
+  }
+  offset[n] = write;
+  return { offset, len: len.subarray(0, write), dist: dist.subarray(0, write) };
 }

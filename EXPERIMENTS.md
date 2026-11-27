@@ -33,8 +33,32 @@ Scores are mean checker points per image (0 to 1,000) on the kit's practice set 
 | 25 | Heavy finalists (zlib weight over 350 kB, about 3 of 56 test images) get 2 passes and 1 block pass | -3 on those images | caps the worst case: a set of the 8 heaviest test images takes 24-26 s here |
 | 26 | Kit grade-local, process driver, two executions | **783,122** | reproduced byte for byte; repository 99 kB |
 
-Timing on this machine (i7-12700H laptop, speed varies by up to 60% with heat): typical sets 15-23 s, the worst
-test set 24-30 s. The kit's own scale compressor, which its notes put at "about 2 s a set" on their machine, takes
-1.5 s here, so the grader may be about 1.3 times slower.
 
-Average over all seven test sets (practice and A-F): 779.5.
+## Second round (after the first submission ranked about 106th of 4,468 on the practice board)
+
+| # | Change | Result | Notes |
+| --- | --- | --- | --- |
+| 27 | Exact-Up: rows identical to the row above written with Up (zeros) | flat images -0.3% to -2.4% on 5 of 7, worse on 2 | palette images now compress both plans when zlib cannot tell them apart |
+| 28 | **Search every position, also inside long matches** (no skipping) | small images 789.8 -> 800.3, 3x slower | the parse can choose where to cut runs of 258-byte matches |
+| 29 | The O(1) run/pattern shortcut in record mode too | same bytes | not the bottleneck: the parse was (256 lengths tried a byte in long repeats) |
+| 30 | Continuation-aware parse: a match that continues the previous position's tries only its first 16 lengths and its full length | 800.0, as fast as before | 24-image bench 781.2 -> 789.7 |
+| 31 | ...but photographic i006 got worse (0.862 -> 0.874): price iteration drifts with every interior match | | |
+| 32 | Interior hiding variants (keep the last K positions of each long match) | K = 16/64 lose the flat gain | the gain needs the deep interiors |
+| 33 | Per-block choice between hidden and full interiors | no change | the full matches win every block from the same prices |
+| 34 | **Whole-stream passes on hidden interiors, block re-parses on all matches** | 789.3 (bench), i006 0.842 | best of both, and faster |
+| 35 | Stitched plan: per 16-row band, the plan (none/brute/bands) that compresses smallest after the stitched data | practice i002 0.775 -> 0.755 | cheap (50-100 ms); zlib favours it a little |
+| 36 | Fixed filter plans added to stitching; finer bands | mixed | not taken |
+| 37 | Block splitter: finer grid, more tries, bottom-up merge | +0.0 to +0.2 | not taken |
+| 38 | Row-distance candidates (a row and two rows up offered at every position) | +0.27 for +30% time | not taken |
+| 39 | First prices from the fixed Huffman code | 788.0 vs 789.3 | worse |
+| 40 | **First prices from a literals-only model** (literal-heavy basin) | 792.6 vs 792.0 | alpha images -1.3% to -1.7%; grey images worse |
+| 41 | Both basins followed to the end, cheaper kept | +1.4 on small images for 1.7x time | basin chosen by colour type instead: greedy for grey, literal otherwise |
+| 42 | More passes and block rounds; small images get more | +1.3 to +2.7 | trimmed to fit the time budget |
+| 43 | Smaller brute-force dictionary or lower zlib level for trials | 0.3% to 1% worse | kept 32 KiB, level 7 |
+| 44 | Repeated rows weigh only None and Up; zero rows weigh nothing | same choices | fewer zlib calls on alpha images |
+| 45 | Kit grade-local, process driver, two executions | **795,842** | reproduced byte for byte |
+
+Averages over the seven test sets: 779.5 for the first submission, 795.8 now (practice 795.8, A 792.1, B 799.5,
+C 784.9, D 799.4, E 789.3, F 809.7). Timing on this laptop, which slows by up to 60% when hot: the new version
+takes about 1.2 times the first submission's time on typical sets (23-28 s here) and 1.3 times on the set of the 8
+heaviest test images (35 s here, against the kit's scale compressor at 1.7 s for "about 2 s"); memory about 240 MB.

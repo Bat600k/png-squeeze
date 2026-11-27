@@ -119,6 +119,17 @@ export function entropyFilters(img: Layout): Uint8Array {
   return types;
 }
 
+/** Whether rows [y0, y1) each equal the row above them. */
+function sameRows(s: Uint8Array, stride: number, y0: number, y1: number): boolean {
+  for (let i = y0 * stride; i < y1 * stride; i++) if (s[i] !== s[i - stride]) return false;
+  return true;
+}
+
+function allZero(s: Uint8Array, from: number, to: number): boolean {
+  for (let i = from; i < to; i++) if (s[i] !== 0) return false;
+  return true;
+}
+
 export type BruteOptions = {
   /** zlib level the trials are weighed at. */
   level: number;
@@ -160,8 +171,14 @@ export function bruteFilters(img: Layout, options: Partial<BruteOptions> = {}): 
     const at = y * (stride + 1);
     const dict = raw.subarray(Math.max(0, at - context), at);
     const rows = Math.min(lookahead + 1, img.height - y);
+    // Rows that repeat the row above filter to zeros under Up: only None and Up are worth weighing, and where the
+    // rows are zeros themselves both write the same bytes, so nothing needs weighing at all.
+    const repeat = y > 0 && sameRows(img.samples, stride, y, y + rows);
+    const blank = repeat && allZero(img.samples, y * stride, (y + rows) * stride);
+    sizes.fill(Infinity);
     let bestT = 0;
-    for (let t = 0; t < 5; t++) {
+    for (let t = 0; t < 5 && !blank; t++) {
+      if (repeat && t !== 0 && t !== 2) continue;
       for (let k = 0; k < rows; k++) {
         const yy = y + k;
         const cur = img.samples.subarray(yy * stride, (yy + 1) * stride);
@@ -189,3 +206,58 @@ export function bruteFilters(img: Layout, options: Partial<BruteOptions> = {}): 
   return types;
 }
 
+
+/**
+ * A plan stitched band by band from several plans: for each band of `band` rows, in order, the plan whose rows
+ * compress smallest after the stitched data so far (zlib with that data as the dictionary). Regions that suit
+ * different plans (flat interface rows, photographs) each get the one that serves them.
+ */
+export function stitchPlans(img: Layout, plans: Uint8Array[], band = 16, level = 6, context = 32768): Uint8Array {
+  const stride = img.width * img.bpp;
+  const raws = plans.map((p) => applyFilters(img, p));
+  const out = new Uint8Array(img.height);
+  const stitched = new Uint8Array(img.height * (stride + 1));
+  for (let y = 0; y < img.height; y += band) {
+    const y1 = Math.min(img.height, y + band);
+    const at = y * (stride + 1);
+    const end = y1 * (stride + 1);
+    const dict = stitched.subarray(Math.max(0, at - context), at);
+    let best = Infinity;
+    let pick = 0;
+    for (let k = 0; k < plans.length; k++) {
+      // Plans that agree on every row of the band cost the same: weigh each distinct band once.
+      let dup = -1;
+      for (let j = 0; j < k && dup < 0; j++) {
+        let same = true;
+        for (let r = y; r < y1 && same; r++) same = plans[j][r] === plans[k][r];
+        if (same) dup = j;
+      }
+      if (dup >= 0) continue;
+      const input = raws[k].subarray(at, end);
+      const size = deflateSync(input, dict.length > 0 ? { level, memLevel: TRIAL_MEMLEVEL, chunkSize: TRIAL_CHUNK, dictionary: dict } : { level, memLevel: TRIAL_MEMLEVEL, chunkSize: TRIAL_CHUNK }).length;
+      streamDone();
+      if (size < best) {
+        best = size;
+        pick = k;
+      }
+    }
+    stitched.set(raws[pick].subarray(at, end), at);
+    for (let r = y; r < y1; r++) out[r] = plans[pick][r];
+  }
+  return out;
+}
+
+/** Up for every row identical to the row above (it filters to zeros), no filter elsewhere. */
+export function exactUpFilters(img: Layout): Uint8Array {
+  const stride = img.width * img.bpp;
+  const types = new Uint8Array(img.height);
+  const s = img.samples;
+  for (let y = 1; y < img.height; y++) {
+    let i = 0;
+    const a = y * stride;
+    const b = a - stride;
+    while (i < stride && s[a + i] === s[b + i]) i++;
+    if (i === stride) types[y] = 2;
+  }
+  return types;
+}

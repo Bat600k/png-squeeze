@@ -3,12 +3,13 @@
 
 import { deflateSync } from 'node:zlib';
 import { formsOf, chunkOverhead, type Form } from './forms.ts';
-import { applyFilters, bruteFilters, entropyFilters, fixedFilters, type Layout } from './filtering.ts';
+import { applyFilters, bruteFilters, exactUpFilters, fixedFilters, stitchPlans, type Layout } from './filtering.ts';
 import { zlibCompress, DEFAULT_OPTIONS, type DeflateOptions } from './deflate/index.ts';
 import { ihdr, writePng, type Chunk } from './png/chunks.ts';
 import { type Image } from './png/decode.ts';
 
-export type Candidate = { form: Form; plan: string; raw: Uint8Array; screened: number };
+/** A form with a filter plan applied; `exact` ones are cheap enough to go through our deflate whatever zlib says. */
+export type Candidate = { form: Form; plan: string; raw: Uint8Array; screened: number; exact: boolean };
 
 export type SqueezeOptions = {
   deflate: DeflateOptions;
@@ -20,6 +21,11 @@ export type SqueezeOptions = {
    */
   heavyScreened: number;
   heavyDeflate: Partial<DeflateOptions>;
+  /** Candidates of at most this many bytes (palette and grey data) compress fast: they get `smallDeflate` on top. */
+  smallBytes: number;
+  smallDeflate: Partial<DeflateOptions>;
+  /** Larger (RGB, RGBA) candidates get `largeDeflate` on top. */
+  largeDeflate: Partial<DeflateOptions>;
   log?: (line: string) => void;
 };
 
@@ -27,7 +33,10 @@ export const DEFAULT_SQUEEZE: SqueezeOptions = {
   deflate: DEFAULT_OPTIONS,
   finalists: 1,
   heavyScreened: 350_000,
-  heavyDeflate: { passes: 2, blockPasses: 1 },
+  heavyDeflate: { passes: 2, blockRounds: 2, blockPasses: 1, contCap: 16 },
+  smallBytes: 1_100_000,
+  smallDeflate: { passes: 4, blockRounds: 3, blockPasses: 2, contCap: 16 },
+  largeDeflate: { passes: 3, blockRounds: 2, blockPasses: 2, contCap: 16 },
 };
 
 // Level 6 ranks the candidates as well as level 9 did on every test set, in a third of the time (EXPERIMENTS.md).
@@ -45,17 +54,34 @@ function weigh(raw: Uint8Array): number {
  */
 function candidatesFor(form: Form, img: Layout): Candidate[] {
   const extra = chunkOverhead(form);
-  const make = (plan: string, types: Uint8Array): Candidate => {
+  const make = (plan: string, types: Uint8Array, exact = false): Candidate => {
     const raw = applyFilters(img, types);
-    return { form, plan, raw, screened: weigh(raw) + extra };
+    return { form, plan, raw, screened: weigh(raw) + extra, exact };
   };
-  const none = make('none', fixedFilters(img.height, 0));
-  if (form.colourType === 3) return [none];
-  const brute = make('brute', bruteFilters(img));
+  const noneTypes = fixedFilters(img.height, 0);
+  if (form.colourType === 3) {
+    // Palette data compresses fast: both plans go through our deflate. Rows that repeat the row above become runs
+    // of zeros under Up, which often (not always) beats copying them.
+    const out = [make('none', noneTypes, true)];
+    const up = exactUpFilters(img);
+    if (up.some((t) => t !== 0)) out.push(make('exact-up', up, true));
+    return out;
+  }
+  const none = make('none', noneTypes);
+  const bruteTypes = bruteFilters(img);
+  const brute = make('brute', bruteTypes);
+  const plans = [noneTypes, bruteTypes];
+  const out = [none, brute];
   // Where unfiltered rows are far worse than filtered ones (photographic content), leaning towards them never won on
   // the test sets, and these are the slowest images: skip that plan there.
-  if (none.screened > 2 * brute.screened) return [none, brute];
-  return [none, brute, make('bands', bruteFilters(img, { lookahead: 2, commit: 2, zeroBias: 0.3 }))];
+  if (none.screened <= 2 * brute.screened) {
+    const bandTypes = bruteFilters(img, { lookahead: 2, commit: 2, zeroBias: 0.3 });
+    plans.push(bandTypes);
+    out.push(make('bands', bandTypes));
+  }
+  // Each band of rows from whichever plan serves it best.
+  out.push(make('stitched', stitchPlans(img, plans)));
+  return out;
 }
 
 /** All candidates, the smallest by zlib first. */
@@ -80,14 +106,38 @@ export function pngOf(width: number, height: number, form: Form, idat: Uint8Arra
 
 /** The smallest PNG we can make of the image. */
 export function squeeze(image: Image, opts: SqueezeOptions = DEFAULT_SQUEEZE): Uint8Array {
-  // Only the finalists' data is kept through the expensive stage.
-  const finalists = screen(image).slice(0, Math.max(1, opts.finalists));
-  let best: Uint8Array | null = null;
-  for (const c of finalists) {
-    const settings = c.screened > opts.heavyScreened ? { ...opts.deflate, ...opts.heavyDeflate } : opts.deflate;
+  // Only the finalists' data is kept through the expensive stage: the best by zlib, and the cheap exact ones that
+  // zlib cannot tell apart from it (within 1%).
+  const ranked = screen(image);
+  const finalists = ranked.filter((c, k) => k < Math.max(1, opts.finalists) || (c.exact && c.screened <= ranked[0].screened * 1.01));
+  const settingsOf = (c: Candidate): DeflateOptions => {
+    const size = c.raw.length <= opts.smallBytes ? opts.smallDeflate : opts.largeDeflate;
+    // Grey data settles better from a greedy parse's prices; palettes, RGB and RGBA from the literal-heavy start.
+    const grey = c.form.colourType === 0 || c.form.colourType === 4;
+    const basins: DeflateOptions['basins'] = grey ? ['greedy'] : ['literal'];
+    return { ...opts.deflate, basins, ...size, ...(c.screened > opts.heavyScreened ? opts.heavyDeflate : {}) };
+  };
+  const compress = (c: Candidate, settings: DeflateOptions): Uint8Array => {
     const file = pngOf(image.width, image.height, c.form, zlibCompress(c.raw, settings));
-    opts.log?.(`${c.form.name}/${c.plan}: screened ${c.screened}, file ${file.length}`);
-    if (best === null || file.length < best.length) best = file;
+    opts.log?.(`${c.form.name}/${c.plan} [${settings.basins.join('+')}]: screened ${c.screened}, file ${file.length}`);
+    return file;
+  };
+  // Every finalist from the first price basin; the further basins only for the winner.
+  let best: Uint8Array | null = null;
+  let winner: Candidate | null = null;
+  for (const c of finalists) {
+    const settings = settingsOf(c);
+    const file = compress(c, { ...settings, basins: settings.basins.slice(0, 1) });
+    if (best === null || file.length < best.length) {
+      best = file;
+      winner = c;
+    }
+  }
+  const won = winner as Candidate;
+  const settings = settingsOf(won);
+  for (const basin of settings.basins.slice(1)) {
+    const file = compress(won, { ...settings, basins: [basin] });
+    if (file.length < (best as Uint8Array).length) best = file;
   }
   return best as Uint8Array;
 }

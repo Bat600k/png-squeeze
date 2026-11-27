@@ -4,7 +4,7 @@
 
 import { BitWriter } from './bits.ts';
 import { histogram, newLz, planBlock, writeBlock, type Lz } from './block.ts';
-import { findMatches, type Matches } from './matcher.ts';
+import { findMatches, hideInteriors, type Matches } from './matcher.ts';
 import { optimalParse, parseScratch, pricesFromCounts, type ParseScratch, type Prices } from './parse.ts';
 import { splitSymbols } from './split.ts';
 import { MIN_MATCH } from './tables.ts';
@@ -27,9 +27,22 @@ export type DeflateOptions = {
   relaxCap: number;
   /** Most matches kept per position. */
   keep: number;
+  /** Search inside long matches too. */
+  noSkip?: boolean;
+  /** Positions at the end of a long match that keep their matches (hideInteriors); MAX_MATCH keeps all. */
+  freeTail: number;
+  /** Run the whole-stream passes on the hidden-interior matches. */
+  globalSkip: boolean;
+  /** Lengths tried at the start of a match that continues the previous position's. */
+  contCap: number;
+  /** Candidate cut points over the parse, and how many of the best-estimated ones are costed exactly. */
+  gridPoints: number;
+  splitTries: number;
+  /** Price-iteration starting points, each followed to the end; the cheapest result wins. */
+  basins: ('greedy' | 'literal')[];
 };
 
-export const DEFAULT_OPTIONS: DeflateOptions = { depth: 512, skipDepth: 512, nice: 258, passes: 3, blockRounds: 2, blockPasses: 2, maxBlocks: 64, relaxCap: 258, keep: 4 };
+export const DEFAULT_OPTIONS: DeflateOptions = { depth: 512, skipDepth: 512, nice: 258, passes: 5, blockRounds: 3, blockPasses: 3, maxBlocks: 64, relaxCap: 258, keep: 4, contCap: 32, noSkip: true, freeTail: 258, globalSkip: true, gridPoints: 1500, splitTries: 3, basins: ['literal'] };
 
 /** Buffers one compression reuses across its passes: the parser's, and one parse-sized symbol buffer that every pass
  * writes into (what is kept is copied out at its exact size). */
@@ -78,6 +91,13 @@ function pricesOf(lz: Lz, from: number, to: number): Prices {
   return pricesFromCounts(h.litlen, h.dist);
 }
 
+/** Prices as if every byte were a literal: matches look dear, so the first parse takes only the clearly good ones. */
+function literalPrices(data: Uint8Array): Prices {
+  const lit = new Uint32Array(286);
+  for (let i = 0; i < data.length; i++) lit[data[i]]++;
+  return pricesFromCounts(lit, new Uint32Array(30));
+}
+
 /** A parse with its blocks: symbol index cuts and the matching byte positions. */
 type Layout = { lz: Lz; symCuts: number[]; byteCuts: number[]; bits: number };
 
@@ -103,52 +123,73 @@ function layoutOf(lz: Lz, symCuts: number[]): Layout {
 }
 
 /** Re-parses every block of `layout` alone (no match crosses a cut) under prices learnt from its own symbols. */
-function reparseBlocks(data: Uint8Array, m: Matches, layout: Layout, passes: number, relaxCap: number, work: Work): Layout {
+/** Re-parses every block of `layout` alone (no match crosses a cut) under prices learnt from its own symbols. */
+function reparseBlocks(data: Uint8Array, m: Matches, layout: Layout, passes: number, relaxCap: number, contCap: number, work: Work): Layout {
   const { lz, symCuts, byteCuts } = layout;
   const next = fresh(work);
   const cuts = [0];
-  for (let b = 0; b + 1 < symCuts.length; b++) {
+  const chain = (matches: Matches, start: number, b: number) => {
     let prices = pricesOf(lz, symCuts[b], symCuts[b + 1]);
     for (let p = 0; p < passes; p++) {
-      const start = next.count;
-      optimalParse(data, m, byteCuts[b], byteCuts[b + 1], prices, next, work.parse, relaxCap);
-      if (p + 1 < passes) {
-        prices = pricesOf(next, start, next.count);
-        next.count = start;
-      }
+      next.count = start;
+      optimalParse(data, matches, byteCuts[b], byteCuts[b + 1], prices, next, work.parse, relaxCap, 8, contCap);
+      if (p + 1 < passes) prices = pricesOf(next, start, next.count);
     }
+  };
+  for (let b = 0; b + 1 < symCuts.length; b++) {
+    chain(m, next.count, b);
     cuts.push(next.count);
   }
   return layoutOf(compact(next), cuts);
 }
 
+function copyMatches(m: Matches): Matches {
+  return { offset: m.offset.slice(), len: m.len.slice(), dist: m.dist.slice() };
+}
+
 /** Raw DEFLATE stream of `data`. */
 export function deflateRaw(data: Uint8Array, opts: DeflateOptions = DEFAULT_OPTIONS): Uint8Array {
   const n = data.length;
-  const m = findMatches(data, { depth: opts.depth, nice: opts.nice, skipDepth: opts.skipDepth, keep: opts.keep });
-
+  const found = findMatches(data, { depth: opts.depth, nice: opts.nice, skipDepth: opts.skipDepth, keep: opts.keep, noSkip: opts.noSkip });
+  const m = hideInteriors(found, n, opts.nice, opts.freeTail);
+  // The whole-stream passes may run with long-match interiors hidden (the classic skip): their prices converge
+  // better, notably on photographic content, and the blocks then re-parse with every match available.
+  const g = opts.globalSkip ? hideInteriors(copyMatches(m), n, opts.nice, 0) : m;
   const work = workFor(n);
-  let lz = greedyParse(data, m, work);
-  for (let p = 0; p < opts.passes; p++) {
-    const prices = pricesOf(lz, 0, lz.count);
-    const next = fresh(work);
-    optimalParse(data, m, 0, n, prices, next, work.parse, opts.relaxCap);
-    lz = compact(next);
+
+  /** Whole-stream passes from a first price model, then rounds of block splitting and re-parsing. */
+  const compressFrom = (first: Prices | null): Layout => {
+    let lz = greedyParse(data, g, work);
+    for (let p = 0; p < opts.passes; p++) {
+      const prices = p === 0 && first !== null ? first : pricesOf(lz, 0, lz.count);
+      const next = fresh(work);
+      optimalParse(data, g, 0, n, prices, next, work.parse, opts.relaxCap, 8, opts.contCap);
+      lz = compact(next);
+    }
+    let best = layoutOf(lz, [0, lz.count]);
+    let current = best;
+    for (let r = 0; r < opts.blockRounds; r++) {
+      const split = layoutOf(current.lz, splitSymbols(current.lz, opts.maxBlocks, opts.gridPoints, opts.splitTries));
+      if (split.bits < best.bits) best = split;
+      current = reparseBlocks(data, m, split, opts.blockPasses, opts.relaxCap, opts.contCap, work);
+      if (current.bits < best.bits) best = current;
+    }
+    return best;
+  };
+
+  // The price iteration settles in different basins depending on where it starts: from a greedy parse's statistics
+  // (match-heavy) or from a literals-only model (literal-heavy, better on photographs). Each basin asked for is
+  // followed to the end, and the cheapest result is written.
+  let best: Layout | null = null;
+  for (const basin of opts.basins) {
+    const layout = compressFrom(basin === 'literal' ? literalPrices(data) : null);
+    if (best === null || layout.bits < best.bits) best = layout;
   }
 
-  let best = layoutOf(lz, [0, lz.count]);
-  let current = best;
-  for (let r = 0; r < opts.blockRounds; r++) {
-    const split = layoutOf(current.lz, splitSymbols(current.lz, opts.maxBlocks));
-    if (split.bits < best.bits) best = split;
-    current = reparseBlocks(data, m, split, opts.blockPasses, opts.relaxCap, work);
-    if (current.bits < best.bits) best = current;
-  }
-
-  const { lz: out, symCuts, byteCuts } = best;
+  const { lz: out, symCuts, byteCuts } = best as Layout;
   const w = new BitWriter(Math.max(1024, n >> 2));
   for (let b = 0; b + 1 < symCuts.length; b++) {
-    const plan = planBlock(out, symCuts[b], symCuts[b + 1], byteCuts[b + 1] - byteCuts[b]);
+    const plan = planBlock(out, symCuts[b], symCuts[b + 1], byteCuts[b + 1] - byteCuts[b], true);
     writeBlock(w, plan, out, symCuts[b], symCuts[b + 1], data, byteCuts[b], byteCuts[b + 1], b + 2 === symCuts.length);
   }
   return w.bytes();
