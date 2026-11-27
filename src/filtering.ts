@@ -143,6 +143,8 @@ export type BruteOptions = {
   stickyBias: number;
   /** Rows given the chosen filter at each step (at most lookahead + 1): above 1, whole bands share a filter. */
   commit: number;
+  /** Whether Average is among the filters tried (it is almost never chosen for colour data). */
+  average: boolean;
 };
 
 // zlib output chunk for a trial: small enough to come from Node's shared buffer pool, so thousands of trials leave
@@ -151,7 +153,7 @@ const TRIAL_CHUNK = 2048;
 // memLevel 8 makes the same choices as 9 on every test set with a smaller zlib state per trial.
 const TRIAL_MEMLEVEL = 8;
 
-export const BRUTE: BruteOptions = { level: 7, context: 32768, zeroBias: 0, lookahead: 0, stickyBias: 0, commit: 1 };
+export const BRUTE: BruteOptions = { level: 7, context: 32768, zeroBias: 0, lookahead: 0, stickyBias: 0, commit: 1, average: true };
 
 /**
  * Per row, the filter whose row compresses smallest after the data already chosen: each trial is deflated by zlib
@@ -160,7 +162,7 @@ export const BRUTE: BruteOptions = { level: 7, context: 32768, zeroBias: 0, look
  * Ties go to the lower type.
  */
 export function bruteFilters(img: Layout, options: Partial<BruteOptions> = {}): Uint8Array {
-  const { level, context, zeroBias, lookahead, stickyBias } = { ...BRUTE, ...options };
+  const { level, context, zeroBias, lookahead, stickyBias, average } = { ...BRUTE, ...options };
   const commit = Math.max(1, Math.min(options.commit ?? 1, lookahead + 1));
   const types = new Uint8Array(img.height);
   const stride = img.width * img.bpp;
@@ -178,7 +180,7 @@ export function bruteFilters(img: Layout, options: Partial<BruteOptions> = {}): 
     sizes.fill(Infinity);
     let bestT = 0;
     for (let t = 0; t < 5 && !blank; t++) {
-      if (repeat && t !== 0 && t !== 2) continue;
+      if ((repeat && t !== 0 && t !== 2) || (t === 3 && !average)) continue;
       for (let k = 0; k < rows; k++) {
         const yy = y + k;
         const cur = img.samples.subarray(yy * stride, (yy + 1) * stride);

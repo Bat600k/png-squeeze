@@ -62,3 +62,20 @@ Averages over the seven test sets: 779.5 for the first submission, 795.8 now (pr
 C 784.9, D 799.4, E 789.3, F 809.7). Timing on this laptop, which slows by up to 60% when hot: the new version
 takes about 1.2 times the first submission's time on typical sets (23-28 s here) and 1.3 times on the set of the 8
 heaviest test images (35 s here, against the kit's scale compressor at 1.7 s for "about 2 s"); memory about 240 MB.
+
+## Third round
+
+| # | Change | Result | Notes |
+| --- | --- | --- | --- |
+| 46 | Extreme deflate effort (11x time) on the practice candidates | 794.9 -> 799.0 | effort explains about 4 of the 11 points to the leader |
+| 47 | Per-row filters by the region's own entropy in the photo rows of i003 | no change | the filters were already right there |
+| 48 | Which extreme setting pays: contCap 64 +2.5, block rounds 5 +1.2, block passes 4 +0.8, two basins +0.7, passes 10 +0.5, depth/keep +0.3 | | the continuation shortcut was costing the most |
+| 49 | Full relaxation at seams (positions reached by a long match) | 797.5, 2.5x time | seams are too frequent |
+| 50 | **Exact continuation pruning**: a continuing match can only beat the previous position where cost[i] < cost[i-1] or at length-code boundaries whose price rise exceeds the difference; only those lengths are tried | 798.35 = full relaxation, at 1.17x the time of the shortcut | bug found on the way: a block's last two bytes produced a length-2 match (now guarded) |
+| 51 | Plain two-queue Huffman, package-merge only when deeper than 15 bits | same bytes | 1.2 s less on the heaviest set |
+| 52 | Average left out of colour brute force (almost never chosen there) | -0.03 | fewer zlib calls |
+| 53 | Screening at zlib level 4 | set B 801.8 -> 696.8 | mis-ranks badly; level 6 kept |
+| 54 | Kit grade-local, two executions | **799,008** | reproduced byte for byte |
+
+Seven-set average 798.2 (practice 799.0, A 793.7, B 801.8, C 786.9, D 801.3, E 791.4, F 813.2). About 1.28 times the
+first submission's time on both the practice set and the heaviest set (33 s here).

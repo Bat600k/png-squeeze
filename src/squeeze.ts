@@ -33,10 +33,10 @@ export const DEFAULT_SQUEEZE: SqueezeOptions = {
   deflate: DEFAULT_OPTIONS,
   finalists: 1,
   heavyScreened: 350_000,
-  heavyDeflate: { passes: 2, blockRounds: 2, blockPasses: 1, contCap: 16 },
+  heavyDeflate: { passes: 2, blockRounds: 2, blockPasses: 1 },
   smallBytes: 1_100_000,
-  smallDeflate: { passes: 4, blockRounds: 3, blockPasses: 2, contCap: 16 },
-  largeDeflate: { passes: 3, blockRounds: 2, blockPasses: 2, contCap: 16 },
+  smallDeflate: { passes: 4, blockRounds: 3, blockPasses: 2 },
+  largeDeflate: { passes: 3, blockRounds: 2, blockPasses: 2 },
 };
 
 // Level 6 ranks the candidates as well as level 9 did on every test set, in a third of the time (EXPERIMENTS.md).
@@ -68,14 +68,16 @@ function candidatesFor(form: Form, img: Layout): Candidate[] {
     return out;
   }
   const none = make('none', noneTypes);
-  const bruteTypes = bruteFilters(img);
+  // Average is worth trying on grey data only; colour rows practically never choose it.
+  const average = form.colourType === 0 || form.colourType === 4;
+  const bruteTypes = bruteFilters(img, { average });
   const brute = make('brute', bruteTypes);
   const plans = [noneTypes, bruteTypes];
   const out = [none, brute];
   // Where unfiltered rows are far worse than filtered ones (photographic content), leaning towards them never won on
   // the test sets, and these are the slowest images: skip that plan there.
   if (none.screened <= 2 * brute.screened) {
-    const bandTypes = bruteFilters(img, { lookahead: 2, commit: 2, zeroBias: 0.3 });
+    const bandTypes = bruteFilters(img, { lookahead: 2, commit: 2, zeroBias: 0.3, average });
     plans.push(bandTypes);
     out.push(make('bands', bandTypes));
   }

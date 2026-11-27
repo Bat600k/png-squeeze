@@ -24,8 +24,8 @@ in as few bytes as possible, eight images inside one 60-second, single-CPU budge
    - binary-tree match finder (`matcher.ts`) with deep searches at every position, inside long matches too, a
      hashed table of 3-byte strings for short matches, and O(1) insertion for runs and repeating pixel patterns;
    - optimal parsing (`parse.ts`): a shortest path over every position under bit prices learnt from the previous
-     pass; a match that merely continues the previous position's only adds its full length, which keeps long
-     repeated regions cheap to parse;
+     pass; a match that merely continues the previous position's is tried only where it can beat it (at seams
+     and length-code boundaries), the same result as trying every length at a fraction of the cost;
    - the whole-stream passes run with long-match interiors hidden (their prices converge better) and start from a
      literals-only model (or a greedy parse's statistics for grey images): where the price iteration starts decides
      which optimum it settles in;

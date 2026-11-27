@@ -1,10 +1,54 @@
-// Length-limited Huffman code lengths by the package-merge algorithm, and canonical codes from lengths.
+// Length-limited Huffman code lengths (plain Huffman, with package-merge when that is too deep), and canonical codes.
 
 /**
  * Optimal code lengths (each at most `maxBits`) for `freq`. Symbols with frequency 0 get length 0. With a single used
- * symbol it gets length 1.
+ * symbol it gets length 1. An ordinary Huffman code is built first (two queues over the sorted weights, linear after
+ * the sort); only when it is deeper than `maxBits`, which is rare, does package-merge find the limited one.
  */
 export function codeLengths(freq: ArrayLike<number>, maxBits: number): Uint8Array {
+  const n = freq.length;
+  const syms: number[] = [];
+  for (let i = 0; i < n; i++) if (freq[i] > 0) syms.push(i);
+  const m = syms.length;
+  if (m <= 2) {
+    const lengths = new Uint8Array(n);
+    for (const s of syms) lengths[s] = 1;
+    return lengths;
+  }
+  syms.sort((a, b) => freq[a] - freq[b] || a - b);
+  // Nodes 0..m-1 are the leaves in weight order; merged nodes follow. parent[] links each node to its merge.
+  const weight = new Float64Array(2 * m);
+  const parent = new Int32Array(2 * m);
+  for (let i = 0; i < m; i++) weight[i] = freq[syms[i]];
+  let leaf = 0;
+  let inner = m;
+  let next = m;
+  const take = () => (leaf < m && (inner >= next || weight[leaf] <= weight[inner]) ? leaf++ : inner++);
+  while (next < 2 * m - 1) {
+    const a = take();
+    const b = take();
+    weight[next] = weight[a] + weight[b];
+    parent[a] = next;
+    parent[b] = next;
+    next++;
+  }
+  // Depths from the root (the last node) down.
+  const depth = new Uint8Array(2 * m);
+  let deepest = 0;
+  for (let v = 2 * m - 3; v >= 0; v--) {
+    depth[v] = depth[parent[v]] + 1;
+    if (v < m && depth[v] > deepest) deepest = depth[v];
+  }
+  if (deepest <= maxBits) {
+    const lengths = new Uint8Array(n);
+    for (let i = 0; i < m; i++) lengths[syms[i]] = depth[i];
+    return lengths;
+  }
+  return packageMerge(freq, maxBits);
+}
+
+/** Length-limited code lengths by package-merge (used when the plain Huffman code is too deep). */
+function packageMerge(freq: ArrayLike<number>, maxBits: number): Uint8Array {
   const n = freq.length;
   const lengths = new Uint8Array(n);
   const syms: number[] = [];

@@ -33,8 +33,6 @@ export type DeflateOptions = {
   freeTail: number;
   /** Run the whole-stream passes on the hidden-interior matches. */
   globalSkip: boolean;
-  /** Lengths tried at the start of a match that continues the previous position's. */
-  contCap: number;
   /** Candidate cut points over the parse, and how many of the best-estimated ones are costed exactly. */
   gridPoints: number;
   splitTries: number;
@@ -42,7 +40,7 @@ export type DeflateOptions = {
   basins: ('greedy' | 'literal')[];
 };
 
-export const DEFAULT_OPTIONS: DeflateOptions = { depth: 512, skipDepth: 512, nice: 258, passes: 5, blockRounds: 3, blockPasses: 3, maxBlocks: 64, relaxCap: 258, keep: 4, contCap: 32, noSkip: true, freeTail: 258, globalSkip: true, gridPoints: 1500, splitTries: 3, basins: ['literal'] };
+export const DEFAULT_OPTIONS: DeflateOptions = { depth: 512, skipDepth: 512, nice: 258, passes: 5, blockRounds: 3, blockPasses: 3, maxBlocks: 64, relaxCap: 258, keep: 4, noSkip: true, freeTail: 258, globalSkip: true, gridPoints: 1500, splitTries: 3, basins: ['literal'] };
 
 /** Buffers one compression reuses across its passes: the parser's, and one parse-sized symbol buffer that every pass
  * writes into (what is kept is copied out at its exact size). */
@@ -124,7 +122,7 @@ function layoutOf(lz: Lz, symCuts: number[]): Layout {
 
 /** Re-parses every block of `layout` alone (no match crosses a cut) under prices learnt from its own symbols. */
 /** Re-parses every block of `layout` alone (no match crosses a cut) under prices learnt from its own symbols. */
-function reparseBlocks(data: Uint8Array, m: Matches, layout: Layout, passes: number, relaxCap: number, contCap: number, work: Work): Layout {
+function reparseBlocks(data: Uint8Array, m: Matches, layout: Layout, passes: number, relaxCap: number, work: Work): Layout {
   const { lz, symCuts, byteCuts } = layout;
   const next = fresh(work);
   const cuts = [0];
@@ -132,7 +130,7 @@ function reparseBlocks(data: Uint8Array, m: Matches, layout: Layout, passes: num
     let prices = pricesOf(lz, symCuts[b], symCuts[b + 1]);
     for (let p = 0; p < passes; p++) {
       next.count = start;
-      optimalParse(data, matches, byteCuts[b], byteCuts[b + 1], prices, next, work.parse, relaxCap, 8, contCap);
+      optimalParse(data, matches, byteCuts[b], byteCuts[b + 1], prices, next, work.parse, relaxCap);
       if (p + 1 < passes) prices = pricesOf(next, start, next.count);
     }
   };
@@ -163,7 +161,7 @@ export function deflateRaw(data: Uint8Array, opts: DeflateOptions = DEFAULT_OPTI
     for (let p = 0; p < opts.passes; p++) {
       const prices = p === 0 && first !== null ? first : pricesOf(lz, 0, lz.count);
       const next = fresh(work);
-      optimalParse(data, g, 0, n, prices, next, work.parse, opts.relaxCap, 8, opts.contCap);
+      optimalParse(data, g, 0, n, prices, next, work.parse, opts.relaxCap);
       lz = compact(next);
     }
     let best = layoutOf(lz, [0, lz.count]);
@@ -171,7 +169,7 @@ export function deflateRaw(data: Uint8Array, opts: DeflateOptions = DEFAULT_OPTI
     for (let r = 0; r < opts.blockRounds; r++) {
       const split = layoutOf(current.lz, splitSymbols(current.lz, opts.maxBlocks, opts.gridPoints, opts.splitTries));
       if (split.bits < best.bits) best = split;
-      current = reparseBlocks(data, m, split, opts.blockPasses, opts.relaxCap, opts.contCap, work);
+      current = reparseBlocks(data, m, split, opts.blockPasses, opts.relaxCap, work);
       if (current.bits < best.bits) best = current;
     }
     return best;
